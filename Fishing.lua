@@ -1,25 +1,50 @@
 local _, ns = ...
 
--- How one key fishes: with a pole on, out of combat, the Interact keys get an override binding (the kind
--- the game's vehicle and pet bars use) to a secure button that casts Fishing. They're Interact again while
--- the line's out (the bobber is the soft interact target then), while anything else is in front of you, in
--- combat, and once the pole comes off. Soft targeting is set to every input and a cast's reach meanwhile.
+-- FrogFish: one key to fish. With a fishing pole on, out of combat, your Interact key casts Fishing; with the line
+-- out it's Interact again, and the bobber is what it interacts with (the game's soft target), so pressing it when
+-- the bobber bites clicks it. Each press is one action of yours: the addon only decides, out of combat, which it is.
+--
+-- How: an override binding (the kind the game's vehicle and pet bars use) on the Interact keys to a secure button
+-- of ours that casts Fishing, set only while it should cast and cleared the moment combat starts. While the pole's
+-- on: interact soft targeting for any input, the bobber's icon even as a low-priority object, loot straight to your
+-- bags. While the line's out: the bobber picked out all round as far as a cast lands, game sounds up and music and
+-- ambience down so the splash stands out. All through the host's game settings layers, given back when the pole
+-- comes off.
+--
+-- Taint: the binding owner and button are ours, changed only out of combat; never SoftTargetIconInteract (Blizzard
+-- caches it, so a write taints every reader) nor autoLootDefault (Blizzard's gamepad bar listens to it).
+--
+-- Shared with Kit's fish part (_tools/build_kit.py builds it from this file). The host (FrogFish's Load.lua, Kit's
+-- Fish\Part.lua) gives ns.Print, ns.db (ns.defaults' shape) and ns.WantCVars(key, priority, values) (values nil:
+-- wants nothing now; the highest priority wins each), and calls ns.Start at login, ns.Stop to switch it off,
+-- ns.Changed after a setting changes and ns.Status for its status command.
 
 local issecret = FrogLib.issecret
 
-local Fishing = {}
-ns.Fishing = Fishing
+ns.defaults = {
+    enabled = true,
+    autoLoot = true,   -- catches straight into your bags while the pole's on
+    loud = true,       -- game sounds up, music and ambience down while the line's out
+    recast = true,     -- a bobber the game won't pick out: the key casts again (off: it clicks what's under the mouse)
+    warnFar = true,    -- say on screen when the bobber lands out of the key's reach
+    warnSound = false, -- ... with a sound
+    lure = true,       -- say when the pole has no lure on
+    range = 60,        -- yards the bobber can be picked out from while the line's out
+}
 
 local FISHING = 7620 -- Fishing, rank 1 (the ranks share its name)
 local FISHING_RANKS = { [7620] = true, [7731] = true, [7732] = true, [18248] = true }
+local BOBBER = 35591 -- the bobber's object ID
 local POLE = (Enum.ItemWeaponSubclass and Enum.ItemWeaponSubclass.Fishingpole) or 20
 local WEAPON = (Enum.ItemClass and Enum.ItemClass.Weapon) or 2
-local ANY = (Enum.SoftTargetEnableFlags and Enum.SoftTargetEnableFlags.Any) or 3
+local SETTLE = 1.5     -- seconds for the bobber to land and be picked out (or not)
 local LURE_EVERY = 300 -- seconds between "no lure" reminders
 
 local owner = CreateFrame("Frame") -- owns the override bindings
-local button, armed, channeling, castAt, lureWarnedAt, warnedNoKey
-local SETTLE = 1.5 -- seconds for the bobber to land and be picked out (or not) after a cast
+local events = CreateFrame("Frame")
+local button, armed, poleOn, channeling, castAt, softGUID, lureWarnedAt, warnedNoKey
+
+local function FishingName() return C_Spell.GetSpellName(FISHING) end
 
 local function HasPole()
     local id = GetInventoryItemID("player", INVSLOT_MAINHAND or 16)
@@ -28,31 +53,23 @@ local function HasPole()
     return classID == WEAPON and subclassID == POLE
 end
 
-local function FishingName() return C_Spell.GetSpellName(FISHING) or "Fishing" end
-
--- Known by its first rank, or (should Forever number it differently) by its name in your spellbook.
 local function KnowsFishing()
-    local known = IsPlayerSpell or IsSpellKnown
-    if known and known(FISHING) then return true end
-    return C_Spell.GetSpellInfo(FishingName()) ~= nil
+    if IsPlayerSpell and IsPlayerSpell(FISHING) then return true end
+    local name = FishingName()
+    return name ~= nil and C_Spell.GetSpellInfo(name) ~= nil
 end
 
--- Something in front of you to interact with already (the bobber, an NPC, a chest). The bobber
--- is an object, not a unit, so "softinteract" doesn't see it: what the game last said it picked
--- out (PLAYER_SOFT_INTERACT_CHANGED's new target) does. Hidden by the game counts as something.
-local softGUID
-local BOBBER = 35591 -- the fishing bobber's object ID
-
--- Whether the game picked out your bobber: its GUID's object ID (only that field is read: the others may be scrambled,
--- as EllesmereUI found). Hidden by the game counts as the bobber.
+-- The bobber, from its GUID's object ID only (the other fields may be scrambled). Hidden counts as the bobber.
 local function IsBobber(guid)
     if issecret(guid) then return true end
     if type(guid) ~= "string" then return false end
     local kind, _, _, _, _, id = strsplit("-", guid)
     return kind == "GameObject" and tonumber(id) == BOBBER
 end
+ns.IsBobber = IsBobber -- (Kit's Sparkles lights the bobber too)
 
--- With the line out only the bobber counts (an NPC or a mailbox at a dock, picked out instead, would get the key).
+-- Something in front of you to interact with already. With the line out only the bobber counts (an NPC or a
+-- mailbox at a dock picked out instead would get the key).
 local function SoftTarget(lineOut)
     if lineOut then return IsBobber(softGUID) end
     if issecret(softGUID) then return true end
@@ -71,67 +88,48 @@ local function InteractKeys()
     return keys
 end
 
--- The secure button the taken-over keys click: it casts Fishing (its highest rank, by name).
-local function Button()
-    if button then return button end
-    button = CreateFrame("Button", "FrogFishCastButton", UIParent, "SecureActionButtonTemplate")
-    button:RegisterForClicks("AnyUp", "AnyDown")
-    button:SetAttribute("type", "spell")
-    button:SetAttribute("spell", FishingName())
-    button:Hide()
-    return button
-end
-
 ------------------------------------------------------------------------------
--- The pole: game options for fishing while it's on
+-- CVars
 ------------------------------------------------------------------------------
 
-function Fishing:PoleOptions(on)
-    if InCombatLockdown() then return end
-    if on then
-        local values = {
-            softTargetInteract = ANY,         -- Interact works on soft targets with any input
-            SoftTargetIconGameObject = 1,     -- an icon over the bobber once it's targeted
-            SoftTargetIconInteract = 1,       -- (the interact icon itself)
-            SoftTargetLowPriorityIcons = 1,   -- the bobber can count as low priority, icon and all
-            -- The long all-round reach is only while the line's out (Loud below): on all the time,
-            -- an NPC behind you or across the water is picked out, and the key talks to them.
-        }
-        if ns.db.autoLoot then values.autoLootDefault = 1 end
-        FrogLib.CVar.Want(ns.POLE, 20, values)
-    else
-        FrogLib.CVar.Want(ns.POLE, 20, nil)
-    end
+local function PoleCVars(on)
+    if not on then return ns.WantCVars("fish", nil) end
+    ns.WantCVars("fish", 20, {
+        SoftTargetInteract = 3,           -- Interact works on soft targets with any input
+        SoftTargetIconGameObject = 1,     -- the bobber gets its icon...
+        SoftTargetLowPriorityIcons = 1,   -- ...even counted as a low-priority object
+        -- Only what's in front of you and in reach counts, over Sparkles' all-round search: otherwise a mailbox, a
+        -- campfire or an herb behind you is picked out and the key never casts (the line's own layer widens it).
+        SoftTargetInteractArc = 0,
+        SoftTargetInteractOnlyInRange = 1,
+    })
 end
 
--- While the line's in the water: game sounds up, music and ambience down, so the splash stands out;
--- and the bobber picked out wherever it lands, as far as the reach and all round (casts land off to a side).
-function Fishing:Loud(on)
-    if not on then
-        FrogLib.CVar.Want(ns.CAST, 30, nil)
-        return
-    end
+local function LineCVars(on)
+    if not on then return ns.WantCVars("fishline", nil) end
+    local db = ns.db
     local values = {
-        SoftTargetInteractRange = ns.db.range,
-        SoftTargetInteractArc = 2,            -- 0 a narrow cone, 1 wide, 2 all round
-        -- The reach as a hard limit, rather than held to each object's own interaction distance.
-        SoftTargetInteractRangeIsHard = 1,
+        SoftTargetInteractRange = db.range,
+        SoftTargetInteractArc = 2,         -- all round: casts land off to a side
+        SoftTargetInteractRangeIsHard = 1, -- the reach as a hard limit, not each object's own distance
+        SoftTargetInteractOnlyInRange = 0,
+        nameplateGameObjectMaxDistance = db.range, -- the bobber's plate (and its sparkle) as far as it can land
     }
-    if ns.db.loud then
+    if db.loud then
         values.Sound_EnableAllSound, values.Sound_EnableSFX, values.Sound_SFXVolume = 1, 1, 1
         values.Sound_MusicVolume, values.Sound_AmbienceVolume = 0, 0
     end
-    FrogLib.CVar.Want(ns.CAST, 30, values)
+    ns.WantCVars("fishline", 30, values)
 end
 
 ------------------------------------------------------------------------------
--- Arming: the Interact keys cast, or interact
+-- The keys
 ------------------------------------------------------------------------------
 
--- mode: "cast" (the keys click the Fishing button), "mouseover" (the keys interact with what's
--- under the mouse) or nil (the keys are Interact again).
-local function Arm(mode)
-    if InCombatLockdown() then return end
+-- mode: "cast" (the keys click our Fishing button), "mouseover" (they interact with what's under the mouse) or
+-- nil (they're Interact again). Out of combat only. force: bound again even if unchanged (the keys changed).
+local function Arm(mode, force)
+    if InCombatLockdown() or (mode == armed and not force) then return end
     ClearOverrideBindings(owner)
     armed = nil
     if not mode then return end
@@ -139,14 +137,21 @@ local function Arm(mode)
     if #keys == 0 then
         if not warnedNoKey then
             warnedNoKey = true
-            ns.Print("bind the Interact key (Options > Keybindings > Targeting: Interact with Target) to fish with it.")
+            ns.Print("bind Interact with Target (Options > Keybindings > Targeting) to fish with it.")
         end
         return
     end
-    if mode == "cast" then Button() end
+    if mode == "cast" and not button then
+        button = CreateFrame("Button", "FrogFishButton", UIParent, "SecureActionButtonTemplate")
+        button:RegisterForClicks("AnyUp", "AnyDown")
+        button:SetAttribute("type", "spell")
+        button:Hide()
+    end
+    -- By name (your best rank) once the game has it, else by ID; set each time, out of combat.
+    if button then button:SetAttribute("spell", FishingName() or FISHING) end
     for _, key in ipairs(keys) do
         if mode == "cast" then
-            SetOverrideBindingClick(owner, true, key, "FrogFishCastButton", "LeftButton")
+            SetOverrideBindingClick(owner, true, key, "FrogFishButton", "LeftButton")
         else
             SetOverrideBinding(owner, true, key, "INTERACTMOUSEOVER")
         end
@@ -154,27 +159,27 @@ local function Arm(mode)
     armed = mode
 end
 
--- Works out what the keys should do now, and what game options to have (again, with `settings`:
--- they've changed).
-function Fishing:Update(settings)
-    if not ns.db or InCombatLockdown() then return end
-    local pole = ns.db.enabled and HasPole() and KnowsFishing()
-    if settings and pole and self.pole then self:PoleOptions(true) end
-    if pole ~= self.pole then
-        self.pole = pole
-        self:PoleOptions(pole)
-        if pole then self:CheckLure() end
-        -- What's in front of you, and loot windows closing, only matter with a pole on.
-        local events = self.events
-        if events then
-            for _, event in ipairs({ "PLAYER_SOFT_INTERACT_CHANGED", "LOOT_CLOSED" }) do
-                if pole then pcall(events.RegisterEvent, events, event) else events:UnregisterEvent(event) end
-            end
+local function CheckLure()
+    if not ns.db.lure or GetWeaponEnchantInfo() then return end
+    if lureWarnedAt and GetTime() - lureWarnedAt < LURE_EVERY then return end
+    lureWarnedAt = GetTime()
+    ns.Print("no lure on your pole.")
+end
+
+-- What the keys should do now, and the CVars for it.
+local function Update(force)
+    if InCombatLockdown() then return end
+    local pole = ns.db.enabled and HasPole() and KnowsFishing() or false
+    if pole ~= poleOn then
+        poleOn = pole
+        PoleCVars(pole)
+        if pole then CheckLure() end
+        for _, event in ipairs({ "PLAYER_SOFT_INTERACT_CHANGED", "LOOT_CLOSED", "LOOT_READY" }) do
+            if pole then events:RegisterEvent(event) else events:UnregisterEvent(event) end
         end
         if not pole then softGUID = nil end
     end
-    -- The line out and the bobber where the game won't pick it out (soft targeting has rules of its own):
-    -- the key casts again, or with recasting off clicks what's under the mouse. Nothing while it lands.
+    -- No cast while the bobber lands; after that, one the game won't pick out means cast again (or the mouse).
     local want
     if pole and not SoftTarget(channeling) then
         if not channeling then
@@ -183,101 +188,108 @@ function Fishing:Update(settings)
             want = ns.db.recast and "cast" or "mouseover"
         end
     end
-    if want ~= armed then Arm(want) end
+    Arm(want, force)
 end
 
--- The bobber landed beyond the Interact key's reach (or out of the game's view of what's in
--- front of you): said on screen, once per cast, with what the key will do instead.
-function Fishing:WarnFar()
-    if not (ns.db.warnFar and channeling and self.pole) or SoftTarget(true) then return end
-    local text = ns.db.recast and "Bobber out of reach: press Interact to cast again"
-        or "Bobber out of reach: point at it with the mouse and press Interact"
-    if UIErrorsFrame and UIErrorsFrame.AddMessage then
-        UIErrorsFrame:AddMessage(text, 1, 0.82, 0.3, 1)
-    else
-        ns.Print(text)
-    end
-    if ns.db.warnSound then
-        pcall(PlaySound, SOUNDKIT and SOUNDKIT.RAID_WARNING or 8959, "Master")
-    end
+local function WarnFar()
+    local db = ns.db
+    if not (db.warnFar and channeling and poleOn) or SoftTarget(true) then return end
+    -- On screen rather than in chat: this can come in combat.
+    UIErrorsFrame:AddMessage(db.recast and "Bobber out of reach: press Interact to cast again"
+        or "Bobber out of reach: point at it with the mouse and press Interact", 1, 0.82, 0.3, 1)
+    if db.warnSound then PlaySound(SOUNDKIT and SOUNDKIT.RAID_WARNING or 8959, "Master") end
 end
-
-function Fishing:CheckLure()
-    if not ns.db.lure then return end
-    local hasLure = GetWeaponEnchantInfo()
-    if hasLure then return end
-    if lureWarnedAt and GetTime() - lureWarnedAt < LURE_EVERY then return end
-    lureWarnedAt = GetTime()
-    ns.Print("no lure on your pole.")
-end
-
-------------------------------------------------------------------------------
--- Events
-------------------------------------------------------------------------------
 
 local function IsFishing(spellID)
     if issecret(spellID) or not spellID then return false end
     return FISHING_RANKS[spellID] or C_Spell.GetSpellName(spellID) == FishingName()
 end
 
-function Fishing:Init()
-    local events = CreateFrame("Frame")
-    self.events = events -- (Update adds the soft target and loot events while a pole's on)
-    for _, event in ipairs({ "PLAYER_EQUIPMENT_CHANGED", "PLAYER_REGEN_ENABLED", "PLAYER_ENTERING_WORLD",
-        "UPDATE_BINDINGS", "SPELLS_CHANGED" }) do
+local function UpdateSoon() C_Timer.After(0.3, Update) end -- soft targets settle a moment after a change
+
+events:SetScript("OnEvent", function(_, event, ...)
+    if event == "PLAYER_REGEN_DISABLED" then
+        -- The last moment the keys can be handed back before combat locks them.
+        ClearOverrideBindings(owner)
+        armed = nil
+        return
+    elseif event == "PLAYER_SOFT_INTERACT_CHANGED" then
+        softGUID = select(2, ...)
+    elseif event == "LOOT_READY" then
+        -- Catches straight into your bags, taken here rather than by setting autoLootDefault: Blizzard's gamepad
+        -- bar listens to that CVar and would carry our taint into its interact.
+        local autoLooted = ...
+        -- (heard only while the pole is on; a mob you skin or kill with it on is left for you)
+        local catch = not IsFishingLoot or IsFishingLoot()
+        if ns.db.autoLoot and not autoLooted and catch then
+            for slot = GetNumLootItems(), 1, -1 do LootSlot(slot) end
+        end
+        return
+    elseif event == "UPDATE_BINDINGS" then
+        return Update(true)
+    elseif event == "UNIT_SPELLCAST_CHANNEL_START" or event == "UNIT_SPELLCAST_CHANNEL_STOP" then
+        if not IsFishing(select(3, ...)) then return end
+        channeling = event == "UNIT_SPELLCAST_CHANNEL_START"
+        LineCVars(channeling)
+        if channeling then
+            castAt = GetTime()
+            CheckLure()
+            C_Timer.After(SETTLE + 0.05, function()
+                Update()
+                WarnFar()
+            end)
+        end
+    end
+    Update()
+    UpdateSoon()
+end)
+
+-- At login, once the host's settings are in place (ns.db).
+function ns.Start()
+    for _, event in ipairs({ "PLAYER_EQUIPMENT_CHANGED", "PLAYER_REGEN_ENABLED", "PLAYER_REGEN_DISABLED",
+        "PLAYER_ENTERING_WORLD", "UPDATE_BINDINGS", "SPELLS_CHANGED" }) do
         pcall(events.RegisterEvent, events, event)
     end
-    local function UpdateNow() self:Update() end
-    events:RegisterEvent("PLAYER_REGEN_DISABLED")
     events:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_START", "player")
     events:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_STOP", "player")
-    events:SetScript("OnEvent", function(_, event, ...)
-        local spellID = select(3, ...) -- the channel events' third value
-        if event == "PLAYER_SOFT_INTERACT_CHANGED" then
-            softGUID = select(2, ...) -- the new target (empty or nil: nothing)
-        elseif event == "PLAYER_REGEN_DISABLED" then
-            -- The last moment the keys can be handed back before combat locks them.
-            ClearOverrideBindings(owner)
-            armed = nil
-            return
-        elseif event == "UNIT_SPELLCAST_CHANNEL_START" then
-            if not IsFishing(spellID) then return end
-            channeling = true
-            castAt = GetTime()
-            self:Loud(true)
-            self:CheckLure()
-            -- Once the bobber's had time to land: picked out (the key clicks it), or not (the key
-            -- recasts, or clicks what's under the mouse).
-            C_Timer.After(SETTLE + 0.05, function()
-                self:Update()
-                self:WarnFar()
-            end)
-        elseif event == "UNIT_SPELLCAST_CHANNEL_STOP" then
-            if not IsFishing(spellID) then return end
-            channeling = false
-            self:Loud(false)
-        end
-        self:Update()
-        -- The bobber vanishing, a loot window closing: soft targets settle a moment later.
-        C_Timer.After(0.3, UpdateNow)
-    end)
-    self:Update()
+    Update()
+end
+
+-- Switched off (Kit's part): the keys Interact again, the game settings given back, nothing listened to.
+function ns.Stop()
+    events:UnregisterAllEvents()
+    Arm(nil)
+    poleOn, channeling, softGUID = nil, nil, nil
+    PoleCVars(false)
+    LineCVars(false)
+end
+
+-- A setting changed: the game settings asked for follow (the reach, the louder splash), and the keys.
+function ns.Changed()
+    if poleOn then PoleCVars(true) end
+    if channeling then LineCVars(true) end
+    Update(true)
 end
 
 local DOES = {
-    cast = "the key casts (with the line out: the bobber's not picked out, so it casts again)",
+    cast = "the key casts (with the line out: the bobber isn't picked out, so it casts again)",
     mouseover = "line out, bobber not picked out: the key clicks what's under the mouse",
 }
 
-function Fishing:Status()
+local function CVarNow(name)
+    local ok, value = pcall(C_CVar.GetCVar, name)
+    return tostring(ok and value)
+end
+
+-- /fish status: what the key does right now, and why, and what the game took for its soft targeting (it may hold
+-- the reach below what was asked).
+function ns.Status()
     local keys = InteractKeys()
     ns.Print(string.format("%s; pole %s; fishing %s; Interact on %s; %s; something to interact with: %s.",
         ns.db.enabled and "on" or "off", HasPole() and "on" or "off", KnowsFishing() and "known" or "not known",
         #keys > 0 and table.concat(keys, ", ") or "no key",
         DOES[armed] or (channeling and "line out: the key clicks the bobber" or "the key interacts"),
         SoftTarget() and "yes" or "no"))
-    -- What the game took for its soft targeting (it may hold the reach below what was asked).
-    ns.Print(string.format("reach asked %d, the game has %s; cone %s; reach as a hard limit: %s.", ns.db.range,
-        tostring(GetCVar("SoftTargetInteractRange")), tostring(GetCVar("SoftTargetInteractArc")),
-        tostring(GetCVar("SoftTargetInteractRangeIsHard"))))
+    ns.Print(string.format("reach asked %d, the game has %s; arc %s; reach as a hard limit: %s.", ns.db.range,
+        CVarNow("SoftTargetInteractRange"), CVarNow("SoftTargetInteractArc"), CVarNow("SoftTargetInteractRangeIsHard")))
 end

@@ -1,5 +1,14 @@
 # FrogFish
 
+## 0.3.0
+
+- **No more blocked actions from fishing.** FrogFish no longer changes two game settings that Blizzard's own code reads: the interact icon setting (Blizzard keeps its own copy, so a change from an addon could get Blizzard's nameplates blocked) and the game's auto loot setting (the gamepad's action bar listens to it). Catches still go straight into your bags: FrogFish loots them itself, and only fishing loot, so a mob you kill or skin with the pole on is left for you.
+- **Casts with things behind you.** While the pole's on, only what's in front of you and in reach counts as something to interact with, so a mailbox, campfire or herb behind you no longer stops the key from casting.
+- **The bobber's icon as far as it lands.** While the line's out, the bobber's icon shows out to your full reach.
+- **Your settings stay yours.** A setting FrogFish put back at logout isn't written again at the next login, nothing is written in a fight (a reload in one included: it waits for the fight's end), and with the gamepad interface on it never keeps one of the game's temporary gamepad values as yours. After a loading screen the bobber's icon setting goes back on (the game turns it off). Beside Kit's Sparkles, the two no longer undo each other's settings.
+- **New ranks and keys picked up.** The key casts your best rank of Fishing as soon as you learn it, and rebinding Interact takes effect at once.
+- **What's new.** After an update a box says what changed (a chat line with the gamepad interface on), and the settings have a What's new page.
+
 ## 0.2.2
 
 - With the line out, only your bobber counts as what's in front of you: an NPC or a mailbox at a dock no longer gets the key instead.

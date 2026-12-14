@@ -1,7 +1,8 @@
 local _, ns = ...
 
--- The settings controls are FrogLib's (UI.lua); every change calls ns.Refresh().
-local UI = FrogLib.UI.Kit({ refresh = function() ns.Refresh() end })
+-- FrogFish's settings page (Kit's fish part has its own rows). The controls are FrogLib's (UI.lua); every change
+-- calls ns.Changed().
+local UI = FrogLib.UI.Kit({ refresh = function() ns.Changed() end })
 
 local function Build(page)
     local db = ns.db
@@ -29,7 +30,7 @@ end
 
 function ns.ToggleConfig()
     if not ns.window then
-        ns.window = UI.Window("FrogFishConfig", "FrogFish", 460, 460, { { "main", "FrogFish", Build } })
+        ns.window = UI.Window("FrogFishConfig", "FrogFish", 460, 460, { { "main", "FrogFish", Build } }, { news = "FrogFish" })
         return
     end
     ns.window:SetShown(not ns.window:IsShown())
